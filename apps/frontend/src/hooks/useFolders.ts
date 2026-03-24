@@ -1,4 +1,5 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useMemo } from "react";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { folderApi } from "../services/api";
 import type { Folder } from "../types";
 
@@ -6,147 +7,132 @@ interface UseFoldersOptions {
   selectedTeamUuid?: string;
 }
 
-// 폴더 관리를 위한 비즈니스 로직 훅
 export const useFolders = ({ selectedTeamUuid }: UseFoldersOptions) => {
-  // 팀별 폴더 데이터 캐시
-  const [teamFolders, setTeamFolders] = useState<Record<string, Folder[]>>({});
-  // 이미 폴더를 조회한 팀 추적 (중복 API 호출 방지)
-  const fetchedFoldersRef = useRef<Set<string>>(new Set());
+  const queryClient = useQueryClient();
+  // 선택된 팀 외의 다른 팀 폴더 (Sidebar에서 펼칠 때 fetch)
+  const [otherTeamFolders, setOtherTeamFolders] = useState<Record<string, Folder[]>>({});
 
-  // 폴더 조회 (필요한 경우에만)
-  // 이미 조회한 팀은 캐시 사용
-  const fetchFoldersIfNeeded = useCallback(async (teamUuid: string) => {
-    if (fetchedFoldersRef.current.has(teamUuid)) return;
-
-    fetchedFoldersRef.current.add(teamUuid);
-    try {
-      const response = await folderApi.getFolders(teamUuid);
-      if (response.success) {
-        setTeamFolders((prev) => ({
-          ...prev,
-          [teamUuid]: response.data,
-        }));
-      }
-    } catch (error) {
-      console.error("폴더 조회 실패:", error);
-      fetchedFoldersRef.current.delete(teamUuid);
-    }
-  }, []);
-
-  // 폴더 강제 재조회
-  // 캐시를 무효화하고 다시 조회
-  const refetchFolders = useCallback(
-    async (teamUuid: string) => {
-      fetchedFoldersRef.current.delete(teamUuid);
-      await fetchFoldersIfNeeded(teamUuid);
+  // 선택된 팀 폴더는 useQuery로 (TeamPage와 캐시 공유!)
+  const { data: selectedTeamFolderData = [] } = useQuery({
+    queryKey: ["folders", selectedTeamUuid],
+    queryFn: async () => {
+      const res = await folderApi.getFolders(selectedTeamUuid!);
+      return res.success ? res.data : [];
     },
-    [fetchFoldersIfNeeded],
+    enabled: !!selectedTeamUuid,
+  });
+
+  // useEffect 없이 useMemo로 직접 파생 → 연쇄 리렌더 없음
+  const teamFolders = useMemo(
+    () => ({
+      ...otherTeamFolders,
+      ...(selectedTeamUuid ? { [selectedTeamUuid]: selectedTeamFolderData } : {}),
+    }),
+    [otherTeamFolders, selectedTeamUuid, selectedTeamFolderData],
   );
 
-  // 특정 팀의 폴더 목록 반환
-  const getFoldersByTeam = useCallback(
-    (teamUuid: string) => {
-      return teamFolders[teamUuid] || [];
+  // 사이드바에서 다른 팀 펼칠 때 (캐시 없으면 fetch)
+  const fetchFoldersIfNeeded = useCallback(
+    async (teamUuid: string) => {
+      if (teamFolders[teamUuid]) return;
+      const data = await queryClient.fetchQuery({
+        queryKey: ["folders", teamUuid],
+        queryFn: async () => {
+          const res = await folderApi.getFolders(teamUuid);
+          return res.success ? res.data : [];
+        },
+      });
+      setOtherTeamFolders((prev) => ({ ...prev, [teamUuid]: data }));
     },
+    [teamFolders, queryClient],
+  );
+
+  const getFoldersByTeam = useCallback(
+    (teamUuid: string) => teamFolders[teamUuid] || [],
     [teamFolders],
   );
 
-  // 폴더 생성
-  // api 호출 후 성고하면 캐시(teamFolders)에 직접 추가
-  // api를 다시 호출할 필요 없이 즉시 Ui에 반영
+  // 폴더 생성 - 완료 후 캐시 무효화 → 자동 refetch
   const createFolder = useCallback(
     async (teamUuid: string, folderName: string): Promise<Folder> => {
       const response = await folderApi.createFolder({ teamUuid, folderName });
-
       if (response.success) {
-        // 캐시에 새 폴더 추가 (API 재호출 없이 즉시 반영)
-        setTeamFolders((prev) => ({
-          ...prev,
-          [teamUuid]: [...(prev[teamUuid] || []), response.data],
-        }));
+        await queryClient.invalidateQueries({
+          queryKey: ["folders", teamUuid],
+        });
         return response.data;
       }
-
       throw new Error(response.message || "폴더 생성 실패");
     },
-    [],
+    [queryClient],
   );
 
-  // 폴더 삭제
-  // api 호출 후 성공하면 캐시(teamFolder)에서 직접 제거
-  // api를 다시 호출할 필요 없이 즉시 ui에 반영
-  const deleteFolder = useCallback(
-    async (teamUuid: string, folderUuid: string): Promise<void> => {
-      await folderApi.deleteFolder(folderUuid);
-
-      // 캐시에서 해당 폴더 제거 (API 재호출 없이 즉시 반영)
-      setTeamFolders((prev) => ({
-        ...prev,
-        [teamUuid]: (prev[teamUuid] || []).filter(
-          (f) => f.folderUuid !== folderUuid,
-        ),
-      }));
+  // 폴더 삭제 - 진짜 낙관적 업데이트 (UI 먼저, 실패 시 롤백)
+  const deleteFolderMutation = useMutation({
+    mutationFn: ({ folderUuid }: { teamUuid: string; folderUuid: string }) =>
+      folderApi.deleteFolder(folderUuid),
+    onMutate: async ({ teamUuid, folderUuid }) => {
+      await queryClient.cancelQueries({ queryKey: ["folders", teamUuid] });
+      const previous = queryClient.getQueryData<Folder[]>([
+        "folders",
+        teamUuid,
+      ]);
+      // UI 즉시 반영
+      const updated = (previous || []).filter(
+        (f) => f.folderUuid !== folderUuid,
+      );
+      queryClient.setQueryData(["folders", teamUuid], updated);
+      // 선택된 팀은 useQuery가 자동 업데이트, 다른 팀만 직접 업데이트
+      if (teamUuid !== selectedTeamUuid) {
+        setOtherTeamFolders((prev: Record<string, Folder[]>) => ({ ...prev, [teamUuid]: updated }));
+      }
+      return { previous, teamUuid };
     },
-    [],
+    onError: (_err, _vars, context) => {
+      if (context) {
+        // 실패 시 원상복구
+        queryClient.setQueryData(["folders", context.teamUuid], context.previous);
+        if (context.teamUuid !== selectedTeamUuid) {
+          setOtherTeamFolders((prev: Record<string, Folder[]>) => ({
+            ...prev,
+            [context.teamUuid]: context.previous || [],
+          }));
+        }
+      }
+    },
+    onSettled: (_data, _err, { teamUuid }) => {
+      queryClient.invalidateQueries({ queryKey: ["folders", teamUuid] });
+    },
+  });
+
+  const deleteFolder = useCallback(
+    (teamUuid: string, folderUuid: string) =>
+      deleteFolderMutation.mutateAsync({ teamUuid, folderUuid }),
+    [deleteFolderMutation],
   );
 
   // 폴더 이름 수정
   const renameFolder = useCallback(
-    async (
-      teamUuid: string,
-      folderUuid: string,
-      newName: string,
-    ): Promise<void> => {
+    async (teamUuid: string, folderUuid: string, newName: string) => {
       const response = await folderApi.updateFolder(folderUuid, {
         folderName: newName,
       });
-
       if (response.success) {
-        // 캐시에서 해당 폴더 이름 업데이트
-        setTeamFolders((prev) => ({
-          ...prev,
-          [teamUuid]: (prev[teamUuid] || []).map((f) =>
-            f.folderUuid === folderUuid ? { ...f, folderName: newName } : f,
-          ),
-        }));
+        await queryClient.invalidateQueries({
+          queryKey: ["folders", teamUuid],
+        });
       }
     },
-    [],
+    [queryClient],
   );
 
-  // 선택된 팀의 폴더 자동 조회 (URL 변경 시)
-  useEffect(() => {
-    if (!selectedTeamUuid) return;
-
-    // 이미 폴더 데이터가 있으면 스킵
-    if (teamFolders[selectedTeamUuid]) return;
-
-    let cancelled = false;
-
-    const fetchFolders = async () => {
-      fetchedFoldersRef.current.add(selectedTeamUuid);
-      try {
-        const response = await folderApi.getFolders(selectedTeamUuid);
-        if (!cancelled && response.success) {
-          setTeamFolders((prev) => ({
-            ...prev,
-            [selectedTeamUuid]: response.data,
-          }));
-        }
-      } catch (error) {
-        console.error("폴더 조회 실패:", error);
-        if (!cancelled) {
-          fetchedFoldersRef.current.delete(selectedTeamUuid);
-        }
-      }
-    };
-
-    fetchFolders();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedTeamUuid, teamFolders]);
+  // refetchFolders는 invalidate로 대체
+  const refetchFolders = useCallback(
+    async (teamUuid: string) => {
+      await queryClient.invalidateQueries({ queryKey: ["folders", teamUuid] });
+    },
+    [queryClient],
+  );
 
   return {
     teamFolders,

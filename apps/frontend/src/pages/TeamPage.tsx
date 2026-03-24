@@ -5,6 +5,7 @@ import {
   useLocation,
   useSearchParams,
 } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { Link2, X, Search } from "lucide-react";
 import { useTeams } from "../contexts/TeamContext";
 import { teamApi, folderApi } from "../services/api";
@@ -36,6 +37,17 @@ const TeamPage = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+
+  // 폴더를 useQuery로 가져옴
+  // useFolders(Sidebar)와 동일한 queryKey → 캐시 공유 → 중복 요청 없음
+  const { data: folders = [] } = useQuery({
+    queryKey: ["folders", teamUuid],
+    queryFn: async () => {
+      const res = await folderApi.getFolders(teamUuid!);
+      return res.success ? res.data : [];
+    },
+    enabled: !!teamUuid,
+  });
 
   // 이전 teamUuid를 추적하여 팀 변경 감지
   const prevTeamUuidRef = useRef(teamUuid);
@@ -98,23 +110,6 @@ const TeamPage = () => {
           }
         }
 
-        // 폴더 조회
-        if (teamUuid) {
-          const foldersResponse = await folderApi.getFolders(teamUuid);
-          const fetchedFolders = foldersResponse.success
-            ? foldersResponse.data
-            : [];
-
-          if (fetchedFolders.length > 0) {
-            // state로 전달받은 폴더가 있으면 해당 폴더 선택, 없으면 첫번째 폴더
-            const targetFolder = selectedFolderUuidFromRequest
-              ? fetchedFolders.find(
-                  (f) => f.folderUuid === selectedFolderUuidFromRequest,
-                )
-              : null;
-            setSelectedFolder(targetFolder || fetchedFolders[0]);
-          }
-        }
       } catch (error) {
         console.error("데이터 조회 실패:", error);
         setError("데이터를 불러오는 중 오류가 발생했습니다.");
@@ -124,7 +119,22 @@ const TeamPage = () => {
     };
 
     fetchData();
-  }, [teamUuid, teamFromState, selectedFolderUuidFromRequest]);
+  }, [teamUuid, teamFromState]);
+
+  // useQuery로 가져온 폴더 목록이 바뀌면 selectedFolder 설정
+  useEffect(() => {
+    if (folders.length === 0) return;
+    const target = selectedFolderUuidFromRequest
+      ? folders.find((f) => f.folderUuid === selectedFolderUuidFromRequest)
+      : null;
+    setSelectedFolder((prev) => {
+      // 이미 같은 팀의 폴더가 선택돼 있으면 유지
+      if (prev && folders.some((f) => f.folderUuid === prev.folderUuid)) {
+        return prev;
+      }
+      return target || folders[0];
+    });
+  }, [folders, selectedFolderUuidFromRequest]);
 
   // 폴더 선택 핸들러 (Sidebar에서 호출)
   const handleFolderSelect = (folder: FolderType) => {

@@ -1,4 +1,5 @@
-import { useState, useCallback, useMemo, useEffect } from "react";
+import { useState, useCallback, useMemo } from "react";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { linkApi } from "../services/api";
 import type { Link } from "../types";
 
@@ -7,92 +8,68 @@ interface UseLinksOptions {
   folderUuid?: string;
 }
 
-// 링크 관리 훅
 export const useLinks = ({ teamUuid, folderUuid }: UseLinksOptions) => {
-
-  const [links, setLinks] = useState<Link[]>([]);
-
-  const [loading, setLoading] = useState(false);
-
-  const [error, setError] = useState<string | null>(null);
-
+  const queryClient = useQueryClient();
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
-
   const [searchQuery, setSearchQuery] = useState("");
 
-  // 링크 목록 조회
-  const fetchLinks = useCallback(async () => {
-    if (!teamUuid || !folderUuid) return;
-
-    setLoading(true);
-    setError(null);
-
-    try {
+  // useQuery로 교체 - loading/error 자동 관리
+  const {
+    data: links = [],
+    isLoading: loading,
+    error,
+  } = useQuery({
+    queryKey: ["links", teamUuid, folderUuid, selectedTags],
+    queryFn: async () => {
       const options: {
         teamUuid: string;
         folderUuid?: string;
         tags?: string[];
       } = {
-        teamUuid,
+        teamUuid: teamUuid!,
         folderUuid,
       };
-
-      if (selectedTags.length > 0) {
-        options.tags = selectedTags;
-      }
+      if (selectedTags.length > 0) options.tags = selectedTags;
 
       const response = await linkApi.getLinks(options);
-      if (response.success) {
-        setLinks(response.data);
-      } else {
-        setLinks([]);
-      }
-    } catch (err) {
-      setError("링크를 불러오는데 실패했습니다.");
-      console.error("링크 조회 실패:", err);
-      setLinks([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [teamUuid, folderUuid, selectedTags]);
+      return response.success ? response.data : [];
+    },
+    enabled: !!teamUuid && !!folderUuid, // 둘 다 있을 때만 요청
+  });
 
-  // teamUuid, folderUuid, selectedTags 변경 시 자동으로 링크 조회
-  useEffect(() => {
-    fetchLinks();
-  }, [fetchLinks]);
+  // 진짜 낙관적 삭제 - API 응답 전에 UI에서 먼저 제거
+  const deleteMutation = useMutation({
+    mutationFn: (linkUuid: string) => linkApi.deleteLink(linkUuid),
+    onMutate: async (linkUuid) => {
+      // 진행 중인 refetch 취소 (race condition 방지)
+      await queryClient.cancelQueries({
+        queryKey: ["links", teamUuid, folderUuid, selectedTags],
+      });
+      // 현재 데이터 백업 (롤백용)
+      const previous = queryClient.getQueryData<Link[]>([
+        "links",
+        teamUuid,
+        folderUuid,
+        selectedTags,
+      ]);
+      // UI 즉시 업데이트
+      queryClient.setQueryData(
+        ["links", teamUuid, folderUuid, selectedTags],
+        (old: Link[]) => old.filter((l) => l.linkUuid !== linkUuid),
+      );
+      return { previous };
+    },
+    onError: (_err, _linkUuid, context) => {
+      // 실패하면 롤백
+      queryClient.setQueryData(
+        ["links", teamUuid, folderUuid, selectedTags],
+        context?.previous,
+      );
+    },
+  });
 
-  // 링크 삭제
-  const deleteLink = useCallback(async (linkUuid: string) => {
-    try {
-      await linkApi.deleteLink(linkUuid);
-      // 로컬 상태에서도 즉시 제거
-      setLinks((prev) => prev.filter((link) => link.linkUuid !== linkUuid));
-    } catch (err) {
-      console.error("링크 삭제 실패:", err);
-      throw err;
-    }
-  }, []);
-
-  // 태그 클릭 핸들러 - 태그 필터에 추가
-  const handleTagClick = useCallback((tag: string) => {
-    setSelectedTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]));
-  }, []);
-
-  // 태그 필터에서 제거
-  const removeTag = useCallback((tag: string) => {
-    setSelectedTags((prev) => prev.filter((t) => t !== tag));
-  }, []);
-
-  // 모든 태그 필터 초기화
-  const clearTags = useCallback(() => {
-    setSelectedTags([]);
-  }, []);
-
-  // 검색어로 필터링된 링크 목록
-  // 제목, 요약, 태그에서 검색
   const filteredLinks = useMemo(() => {
     if (!searchQuery.trim()) return links;
-
     const query = searchQuery.toLowerCase();
     return links.filter(
       (link) =>
@@ -102,6 +79,16 @@ export const useLinks = ({ teamUuid, folderUuid }: UseLinksOptions) => {
     );
   }, [links, searchQuery]);
 
+  const handleTagClick = useCallback((tag: string) => {
+    setSelectedTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]));
+  }, []);
+
+  const removeTag = useCallback((tag: string) => {
+    setSelectedTags((prev) => prev.filter((t) => t !== tag));
+  }, []);
+
+  const clearTags = useCallback(() => setSelectedTags([]), []);
+
   return {
     links,
     filteredLinks,
@@ -109,8 +96,11 @@ export const useLinks = ({ teamUuid, folderUuid }: UseLinksOptions) => {
     error,
     selectedTags,
     searchQuery,
-    fetchLinks,
-    deleteLink,
+    fetchLinks: () =>
+      queryClient.invalidateQueries({
+        queryKey: ["links", teamUuid, folderUuid],
+      }),
+    deleteLink: deleteMutation.mutate,
     setSearchQuery,
     handleTagClick,
     removeTag,

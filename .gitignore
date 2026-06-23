@@ -265,3 +265,6 @@ package-lock.json
 
 .agents
 .opencode
+
+# Bundle analysis output
+apps/frontend/stats.html

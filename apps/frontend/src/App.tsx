@@ -1,16 +1,18 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider } from "./contexts/AuthContext";
 import ProtectedRoute from "./components/auth/ProtectedRoute";
-import TeamPage from "./pages/TeamPage";
-import MyTeams from "./pages/MyTeams";
-import OAuthApps from "./pages/OAuthApps";
-import Login from "./pages/Login";
-import AuthCallback from "./pages/AuthCallback";
-import InvitePage from "./pages/InvitePage";
-import SettingPage from "./pages/SettingPage";
-import MyPage from "./pages/MyPage";
 import { TeamsProvider } from "./contexts/TeamContext";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+const TeamPage = lazy(() => import("./pages/TeamPage"));
+const MyTeams = lazy(() => import("./pages/MyTeams"));
+const OAuthApps = lazy(() => import("./pages/OAuthApps"));
+const Login = lazy(() => import("./pages/Login"));
+const AuthCallback = lazy(() => import("./pages/AuthCallback"));
+const InvitePage = lazy(() => import("./pages/InvitePage"));
+const SettingPage = lazy(() => import("./pages/SettingPage"));
+const MyPage = lazy(() => import("./pages/MyPage"));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -27,6 +29,7 @@ function App() {
       <BrowserRouter>
         <AuthProvider>
           <TeamsProvider>
+            <Suspense fallback={<div className="flex h-screen items-center justify-center"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600" /></div>}>
             <Routes>
               {/* 루트 경로 - 내 팀 페이지로 리다이렉트 */}
               <Route path="/" element={<Navigate to="/my-teams" replace />} />
@@ -95,6 +98,7 @@ function App() {
                 }
               />
             </Routes>
+            </Suspense>
           </TeamsProvider>
         </AuthProvider>
       </BrowserRouter>
